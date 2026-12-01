@@ -586,19 +586,38 @@ def set_pinned(skill_name: str, pinned: bool) -> bool:
     return _set_field(skill_name, "pinned", bool(pinned))
 
 
-def set_locked(skill_name: str, locked: bool) -> bool:
+def set_locked(skill_name: str, locked: bool, *, unlock_until: Optional[str] = None) -> bool:
     """User declaration (``hermes curator lock``) that the autonomous passes — background review and
     curator — must not change this skill's content. NOT curation-gated: hand-written, bundled and
     hub skills can all be locked; archival eligibility is the separate ``pinned`` axis. True when
-    the write landed."""
-    return bool(_mutate(skill_name, lambda rec: rec.update({"locked": bool(locked)}) or True))
+    the write landed.
+
+    ``unlock_until`` (ISO) keeps the lock but suspends it until then (``hermes curator unlock --for``):
+    the skill reads as unlocked while the timestamp is in the future and locks itself again on the
+    first read after it passes, so a temporary unlock can't be forgotten."""
+    def _apply(rec: dict[str, Any]) -> bool:
+        rec["locked"] = bool(locked)
+        if locked and unlock_until:
+            rec["unlock_until"] = unlock_until
+        else:
+            rec.pop("unlock_until", None)
+        return True
+    return bool(_mutate(skill_name, _apply))
+
+
+def _lock_active(rec: dict[str, Any]) -> bool:
+    """``locked`` right now: a future ``unlock_until`` suspends the lock, an expired one restores it."""
+    if not rec.get("locked"):
+        return False
+    until = _parse_iso_timestamp(rec.get("unlock_until"))
+    return until is None or until <= datetime.now(UTC)
 
 
 def is_locked(skill_name: str) -> bool:
     """``locked`` flag of *skill_name*. Strict on purpose: a corrupt or unreadable sidecar RAISES
     instead of reading as "unlocked" (``load_usage`` returns {} there), so the write guard can fail
     closed rather than silently relax a lock the user set."""
-    return bool(_load_usage_strict().get(skill_name, {}).get("locked"))
+    return _lock_active(_load_usage_strict().get(skill_name, {}))
 
 
 def locked_skill_names(strict: bool = False) -> list[str]:
@@ -606,7 +625,7 @@ def locked_skill_names(strict: bool = False) -> list[str]:
     listings and curator rows must not break; *strict* re-raises instead, for the write guards, which
     cannot read an unknown lock set as "nothing is locked" (#147986)."""
     data = _load_usage_strict() if strict else load_usage()
-    return sorted(name for name, rec in data.items() if rec.get("locked"))
+    return sorted(name for name, rec in data.items() if _lock_active(rec))
 
 
 def forget(skill_name: str) -> None:

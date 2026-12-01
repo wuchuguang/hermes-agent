@@ -114,3 +114,57 @@ def test_lock_commands_refuse_to_rewrite_a_damaged_record(lock_env):
         assert code == 1, (verb, out)
         assert "damaged" in out, (verb, out)
     assert record.read_text(encoding="utf-8") == '{"coding-standards": {"locked": true}'
+
+
+def test_lock_locks_several_names_and_match_globs_in_one_call(lock_env):
+    env = lock_env
+    for name in ("hermes-fork-dev", "hermes-sync-debug", "a4-print-docs", "leading-underscore"):
+        _make_skill(env["skills"], name)
+
+    code, out = _run(env["cli"], "lock", "a4-print-docs", "--match", "hermes-*")
+    assert code == 0, out
+    assert "locked 3/3 skill(s)" in out
+    assert env["usage"].locked_skill_names() == ["a4-print-docs", "hermes-fork-dev", "hermes-sync-debug"]
+
+    # re-applying a policy is idempotent and never touches a non-matching skill
+    assert _run(env["cli"], "lock", "--match", "hermes-*")[0] == 0
+    assert "leading-underscore" not in env["usage"].locked_skill_names()
+
+
+def test_lock_dry_run_reports_without_writing(lock_env):
+    env = lock_env
+    _make_skill(env["skills"], "hermes-fork-dev")
+    code, out = _run(env["cli"], "lock", "--match", "hermes-*", "--dry-run")
+    assert code == 0, out
+    assert "would lock 1 skill(s): hermes-fork-dev" in out
+    assert _sidecar(env["skills"]) == {}
+
+
+def test_unlock_for_suspends_the_lock_and_it_comes_back_by_itself(lock_env):
+    """``unlock --for`` keeps ``locked: true`` and records ``unlock_until``: the guards read the skill as
+    unlocked until it passes, then as locked again with no further command."""
+    env = lock_env
+    _make_skill(env["skills"], "coding-standards")
+    assert _run(env["cli"], "lock", "coding-standards")[0] == 0
+
+    code, out = _run(env["cli"], "unlock", "coding-standards", "--for", "2h")
+    assert code == 0, out
+    assert "unlocked until" in out
+    assert env["usage"].is_locked("coding-standards") is False
+    rec = _sidecar(env["skills"])["coding-standards"]
+    assert rec["locked"] is True and rec["unlock_until"]
+
+    rec["unlock_until"] = "2020-01-01T00:00:00+00:00"  # the suspension elapsed
+    (env["skills"] / ".usage.json").write_text(json.dumps({"coding-standards": rec}), encoding="utf-8")
+    assert env["usage"].is_locked("coding-standards") is True
+    assert env["usage"].locked_skill_names() == ["coding-standards"]
+
+
+def test_unlock_for_rejects_a_none_duration(lock_env):
+    env = lock_env
+    _make_skill(env["skills"], "coding-standards")
+    assert _run(env["cli"], "lock", "coding-standards")[0] == 0
+    code, out = _run(env["cli"], "unlock", "coding-standards", "--for", "soon")
+    assert code == 1
+    assert "is not a duration" in out
+    assert env["usage"].is_locked("coding-standards") is True  # nothing changed

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from datetime import datetime, timezone, UTC
+from datetime import datetime, timezone, UTC, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -241,31 +241,80 @@ def _cmd_pin(args) -> int: return _set_pin(args, True)
 def _cmd_unpin(args) -> int: return _set_pin(args, False)
 
 
+def _profile_skill_names() -> list[str]:
+    """Every skill directory name in the active profile (a lock is keyed by directory name)."""
+    from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
+    found: set[str] = set()
+    for base in get_all_skills_dirs():
+        if not base.is_dir():
+            continue
+        for skill_md in base.rglob("SKILL.md"):
+            if not is_excluded_skill_path(skill_md, root=base):
+                found.add(skill_md.parent.name)
+    return sorted(found)
+
+
 def _set_lock(args, locked: bool) -> int:
     """``hermes curator lock|unlock``: a user declaration stored beside ``pinned`` in the active
     profile's skills/.usage.json, enforced by tools/skill_lock on every agent write path. Any skill
-    can be locked, but the name must resolve in this profile, so a typo never forges a record."""
+    can be locked, but the name must resolve in this profile, so a typo never forges a record.
+
+    Several names and/or ``--match`` globs lock in one call (re-runnable, idempotent, so a policy
+    can be re-applied after installs); ``unlock --for 5h`` suspends a lock instead of lifting it and
+    it comes back by itself."""
+    import fnmatch
+
     from tools import skill_usage
     from tools.skill_manager_tool import _find_skill
     verb = "lock" if locked else "unlock"
-    existing = _find_skill(args.skill)
-    if existing is None:
-        print(f"curator: no skill named '{args.skill}' in the active profile — nothing to {verb}. "
-              f"`hermes skills list` shows the names.")
+    names = [n for n in (getattr(args, "skill", None) or []) if n]
+    for pattern in (getattr(args, "match", None) or []):
+        hit = [n for n in _profile_skill_names() if fnmatch.fnmatch(n, pattern)]
+        if not hit:
+            print(f"curator: no skill matches '{pattern}'")
+        names += hit
+    names = list(dict.fromkeys(names))
+    if not names:
+        print(f"curator: name at least one skill or pass --match with a glob like '*-dev' to {verb}.")
         return 1
-    key = existing["path"].name  # directory name: the key the skill_manage guard resolves to
-    if not skill_usage.set_locked(key, locked):
-        print(f"curator: could not record the {verb} for '{key}': skills/.usage.json is damaged or not "
-              f"writable. Repair it or move it aside.")
-        return 1
-    if locked:
-        print(f"curator: locked '{key}'. The agent can no longer change it: skill_manage, write_file, "
-              f"patch and terminal refuse, in normal turns and the background passes alike, and the "
-              f"curator won't archive it. It stays readable and auto-loadable, and you can still edit it "
-              f"yourself. Unlock with `hermes curator unlock {key}`.")
-    else:
-        print(f"curator: unlocked '{key}'. The agent may edit it again.")
-    return 0
+    until, until_label = None, ""
+    if not locked and (spec := getattr(args, "for_", None)):
+        from hermes_cli.session_filters import format_epoch, parse_duration_seconds
+        if not (secs := parse_duration_seconds(spec)):
+            print(f"curator: '{spec}' is not a duration — use 5h, 30m, 2d, 1w (a bare number means days).")
+            return 1
+        until_ts = datetime.now(UTC).timestamp() + secs
+        until = datetime.fromtimestamp(until_ts, UTC).isoformat()
+        until_label = format_epoch(until_ts)
+    if getattr(args, "dry_run", False):
+        print(f"curator: would {verb} {len(names)} skill(s): {', '.join(names)}")
+        return 0
+    done, failed = [], []
+    for name in names:
+        existing = _find_skill(name)
+        key = existing["path"].name if existing is not None else None
+        # --for keeps the lock and suspends it: set_locked must see locked=True or the record is dropped.
+        if key is None or not skill_usage.set_locked(key, locked or until is not None, unlock_until=until):
+            if key is None:
+                print(f"curator: no skill named '{name}' in the active profile — nothing to {verb}.")
+            failed.append(name)
+            continue
+        done.append(key)
+    for key in done:
+        if locked:
+            print(f"curator: locked '{key}'. The agent can no longer change it: skill_manage, write_file, "
+                  f"patch and terminal refuse, in normal turns and the background passes alike, and the "
+                  f"curator won't archive it. It stays readable and auto-loadable, and you can still edit it "
+                  f"yourself. Unlock with `hermes curator unlock {key}`.")
+        elif until:
+            print(f"curator: '{key}' unlocked until {until_label} — it locks itself again after that.")
+        else:
+            print(f"curator: unlocked '{key}'. The agent may edit it again.")
+    print(f"curator: {verb}ed {len(done)}/{len(names)} skill(s).")
+    if failed:
+        print(f"curator: skipped {len(failed)}: {', '.join(failed)} — no such skill in the active profile "
+              f"(`hermes skills list`), or skills/.usage.json is damaged. Repair it or move it aside.")
+    return 0 if not failed else 1
 
 
 def _cmd_lock(args) -> int: return _set_lock(args, True)
@@ -650,6 +699,12 @@ def _arg(*flags, **kwargs):
 
 
 _SKILL = _arg("skill", help="Skill name")
+_LOCK_TARGET = (
+    _arg("skill", nargs="*", help="Skill name(s); omit when using --match"),
+    _arg("--match", action="append", metavar="GLOB",
+         help="Apply to every skill whose directory name matches this glob (repeatable), e.g. '*-dev'; "
+              "re-run after installing skills to keep a policy applied"),
+)
 _YES = _arg("-y", "--yes", action="store_true", help="Skip the confirmation prompt")
 _STORE_TRUE = dict(action="store_true")
 
@@ -683,8 +738,14 @@ _SUBCOMMANDS = (
     ("pin", "Pin a skill so the curator never auto-transitions it", _cmd_pin, _SKILL),
     ("unpin", "Unpin a skill", _cmd_unpin, _SKILL),
     ("lock", "Lock a skill so the agent cannot change it (skill_manage, write_file, patch and terminal "
-             "refuse; it stays readable and auto-loadable; your own edits are unaffected)", _cmd_lock, _SKILL),
-    ("unlock", "Lift a content lock", _cmd_unlock, _SKILL),
+             "refuse; it stays readable and auto-loadable; your own edits are unaffected)",
+     _cmd_lock, *_LOCK_TARGET,
+     _arg("--dry-run", dest="dry_run", **_STORE_TRUE,
+          help="List the skills that would be locked without writing anything")),
+    ("unlock", "Lift a content lock (--for <5h> suspends it until then instead)", _cmd_unlock, *_LOCK_TARGET,
+     _arg("--for", dest="for_", metavar="DURATION",
+          help="Suspend the lock for a while (5h / 30m / 2d / 1w; a bare number means days) — it "
+               "locks itself again when the time is up")),
     ("list-unmanaged", "List curation-eligible skills with no provenance marker",
      _cmd_list_unmanaged),
     (
