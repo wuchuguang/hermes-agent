@@ -78,6 +78,7 @@ import type { SessionDragPayload } from './composer/inline-refs'
 import { type ComposerScope, ComposerScopeProvider } from './composer/scope'
 import { useComposerActions } from './hooks/use-composer-actions'
 import { paneMirror } from './pane-mirror'
+import { discardUntouchedDraftTile } from './reuse-draft-tab'
 import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
 import { SessionStatusDot } from './session-status-dot'
@@ -791,14 +792,22 @@ const $confirmCloseTile = atom<null | string>(null)
 /** The tile closer, gated: a quiet session closes immediately; a busy or
  *  input-blocked one asks first. One state read — the tile's runtime slice. */
 export function requestCloseSessionTile(storedSessionId: string): void {
-  const runtimeId = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)?.runtimeId
-  const state = runtimeId ? $sessionStates.get()[runtimeId] : undefined
+  const tile = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)
+  const state = tile?.runtimeId ? $sessionStates.get()[tile.runtimeId] : undefined
 
   if (state?.busy || state?.awaitingResponse || state?.needsInput) {
     $confirmCloseTile.set(storedSessionId)
-  } else {
-    closeSessionTile(storedSessionId)
+
+    return
   }
+
+  // A blank tab nobody used leaves an empty session row in the sidebar if we
+  // only drop its tile — closing it discards the session instead.
+  if (discardUntouchedDraftTile(storedSessionId)) {
+    return
+  }
+
+  closeSessionTile(storedSessionId)
 }
 
 /** Mounted once at the shell root: the "Close running tab?" confirmation. */

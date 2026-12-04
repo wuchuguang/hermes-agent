@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { paneMirror } from '@/app/chat/pane-mirror'
 import type { ClientSessionState } from '@/app/types'
@@ -12,7 +12,7 @@ import type { SessionInfo } from '@/types/hermes'
 
 import { $workspaceIsPage } from '../routes'
 
-import { frontUntouchedDraftTab } from './reuse-draft-tab'
+import { discardUntouchedDraftTile, frontUntouchedDraftTab, watchAbandonedDraftTabs } from './reuse-draft-tab'
 
 beforeAll(() => {
   const disposeWorkspace = registry.register({
@@ -141,5 +141,90 @@ describe('the tab-strip "+" reuses an untouched New session draft (#145594)', ()
     states.openSessionTile('draft-a', 'center', 'workspace', undefined, { workspaceMode: 'sessions' })
 
     expect(frontUntouchedDraftTab()).toBe(false)
+  })
+})
+
+describe('closing an untouched draft tab discards its session row', () => {
+  const deleted: string[] = []
+
+  beforeEach(() => {
+    reset()
+    tree.declareDefaultTree(model.group(['workspace'], { active: 'workspace', id: 'main' }))
+    deleted.length = 0
+    states.setSessionTileDelegate({
+      deleteSession: async (id: string) => {
+        deleted.push(id)
+      }
+    } as unknown as states.SessionTileDelegate)
+  })
+
+  afterEach(reset)
+
+  it('deletes the blank session, not just its tile', () => {
+    session.$selectedStoredSessionId.set('loaded-chat')
+    openTile('draft-a', 'rt-a')
+
+    expect(discardUntouchedDraftTile('draft-a')).toBe(true)
+    expect(deleted).toEqual(['draft-a'])
+  })
+
+  it('keeps a draft with typed text', () => {
+    stashSessionDraft('draft-a', 'half-typed question', [])
+    openTile('draft-a', 'rt-a')
+
+    expect(discardUntouchedDraftTile('draft-a')).toBe(false)
+    expect(deleted).toEqual([])
+  })
+})
+
+describe('walking away from a blank tab discards it', () => {
+  const deleted: string[] = []
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    reset()
+    tree.declareDefaultTree(model.group(['workspace'], { active: 'workspace', id: 'main' }))
+    deleted.length = 0
+    states.setSessionTileDelegate({
+      deleteSession: async (id: string) => {
+        deleted.push(id)
+      }
+    } as unknown as states.SessionTileDelegate)
+    openTile('draft-a', 'rt-a')
+    openTile('used-b', 'rt-b', 2)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    reset()
+  })
+
+  it('discards the blank tab the user left, not the one they moved to', () => {
+    session.$activeSessionId.set('rt-a')
+    const stop = watchAbandonedDraftTabs()
+
+    try {
+      session.$activeSessionId.set('rt-b')
+      vi.runAllTimers()
+
+      expect(deleted).toEqual(['draft-a'])
+    } finally {
+      stop()
+    }
+  })
+
+  it('leaves a tab with unsent text alone', () => {
+    stashSessionDraft('draft-a', 'half-typed question', [])
+    session.$activeSessionId.set('rt-a')
+    const stop = watchAbandonedDraftTabs()
+
+    try {
+      session.$activeSessionId.set('rt-b')
+      vi.runAllTimers()
+
+      expect(deleted).toEqual([])
+    } finally {
+      stop()
+    }
   })
 })

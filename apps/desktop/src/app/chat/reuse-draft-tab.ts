@@ -16,7 +16,7 @@ import {
   getSessionOwnerHints,
   sessionMatchesStoredId
 } from '@/store/session'
-import { $sessionStates, $sessionTiles, focusOpenSession, type SessionTile } from '@/store/session-states'
+import { $sessionStates, $sessionTiles, focusOpenSession, type SessionTile, sessionTileDelegate } from '@/store/session-states'
 
 import { mainChatOccupied } from '../open-session'
 import { $workspaceIsPage } from '../routes'
@@ -98,6 +98,54 @@ function mainIsUntouchedDraft(): boolean {
     ownedByDefault(owner ? [owner] : [], $newChatProfile.get() || $activeGatewayProfile.get()) &&
     draftIsEmpty('main', freshDraftScope())
   )
+}
+
+/**
+ * Closing an untouched draft tab: discard the SESSION, not just its tile.
+ *  - otherwise every blank "New session" tab leaves an empty session row
+ *    behind in the sidebar (the row exists as soon as session.create answers).
+ * Returns false when the tab holds anything worth keeping, so the caller closes
+ * the tile as usual.
+ */
+export function discardUntouchedDraftTile(storedSessionId: string): boolean {
+  const tile = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)
+
+  if (!tile || !isUntouchedDraftTile(tile)) {
+    return false
+  }
+
+  void sessionTileDelegate()?.deleteSession(storedSessionId)
+
+  return true
+}
+
+/**
+ * Leaving a blank tab discards it: a "New session" tab you walk away from
+ * without sending is dead weight, and each one leaves an empty session row
+ * behind. Watches the ACTIVE session, so the tab that LOSES focus is the one
+ * dropped; the tick's delay lets the unmounting composer stash what was typed
+ * first — a typed draft is not untouched, so it survives. Returns the
+ * unsubscribe.
+ */
+export function watchAbandonedDraftTabs(): () => void {
+  let last = $activeSessionId.get()
+
+  return $activeSessionId.subscribe(runtimeId => {
+    const previous = last
+    last = runtimeId
+
+    if (!previous || previous === runtimeId) {
+      return
+    }
+
+    setTimeout(() => {
+      const tile = $sessionTiles.get().find(t => t.runtimeId === previous)
+
+      if (tile) {
+        discardUntouchedDraftTile(tile.storedSessionId)
+      }
+    }, 0)
+  })
 }
 
 /**
